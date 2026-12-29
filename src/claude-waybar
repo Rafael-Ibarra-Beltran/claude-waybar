@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Módulo de Waybar con el uso del plan de Claude: el logo y el % de la ventana de 5 horas.
+
+Waybar lo ejecuta de forma continua (exec sin interval) y lee una línea JSON cada vez que
+cambia algo. El logo lo pone el CSS de la barra. Si la ventana de 7 días está en un nivel de
+aviso más alto, se muestra esa. El clic abre claude-popup. Con --once imprime una línea y
+termina.
+"""
+
+import json
+import os
+import sys
+import time
+
+import claude_usage as usage
+from claude_usage import level
+
+INTERVAL = 5  # segundos entre lecturas; solo lee un archivo pequeño
+COLORS = {"warning": "#EBCB8B", "critical": "#BF616A"}
+RANK = ("", "warning", "critical")
+
+
+def mark(text, state):
+    return f"<span color='{COLORS[state]}'>{text}</span>" if state else text
+
+
+def percent(w):
+    return "—" if w["percent"] is None else mark(f"{w['percent']:.0f}%", level(w["percent"]))
+
+
+def waybar_json(data):
+    """Línea JSON para Waybar. text y tooltip van en marcado Pango."""
+    if data is None:
+        return json.dumps({"text": "<span alpha='50%'>—</span>", "class": ["disconnected"],
+                           "tooltip": "<b>Claude</b>\nSin datos: abre Claude Code para leer "
+                                      "los límites"}, ensure_ascii=False)
+    # max se queda con la primera si empatan: la de 5 horas.
+    shown = max(data["windows"], key=lambda w: RANK.index(level(w["percent"])))
+    state, stale = level(shown["percent"]), data["age"] > usage.STALE
+    text = percent(shown)
+    if shown["key"] == "seven_day":
+        text = "7d " + text
+    if stale:
+        text = f"<span alpha='60%'>{text}</span>"
+    tip = ["<b>Uso de Claude</b>"]
+    for w in data["windows"]:
+        tip.append(f"{w['name']}: {percent(w)}")
+        tip.append("Ya se reinició" if w["reset"] is None else usage.reset_text(w["reset"]))
+    tip.append(f"Actualizado {usage.ago(data['age'])}")
+    return json.dumps({"text": text, "tooltip": "\n".join(tip),
+                       "class": [state or "normal"] + (["stale"] if stale else [])},
+                      ensure_ascii=False)
+
+
+def main(argv):
+    last = None
+    while True:
+        line = waybar_json(usage.limits())
+        if line != last:
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                # Waybar cerró la tubería (recarga o fin de sesión): salir sin ruido.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                return 0
+            last = line
+        if "--once" in argv:
+            return 0
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,12 @@
+/* Estilos para ~/.config/waybar/style.css. El logo sale de aquí, así que no son opcionales.
+ * Si ya tienes una regla común con "background:", pon esta después: ese atajo borra la imagen.
+ * La ruta es relativa a style.css. Clases: normal, warning, critical, stale, disconnected. */
+#custom-claude {
+    padding: 0 10px 0 31px;
+    margin: 3px 2px;
+    background-color: #3B4252;
+    background-image: url("../../.local/share/claude-waybar/logo-bar.png");
+    background-repeat: no-repeat;
+    background-position: 9px center;
+    border-radius: 6px;
+}

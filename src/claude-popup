@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Panel de detalle del módulo claude-waybar.
+
+Waybar lo abre con on-click. Es una superficie layer-shell (GTK4 + gtk4-layer-shell)
+transparente que cubre el monitor del cursor; solo se ve la tarjeta, debajo de la barra
+y a la altura del clic. Los demás monitores reciben una superficie transparente igual,
+sin teclado. Se cierra con un clic fuera de la tarjeta, en cualquier monitor (también
+sobre el propio módulo), o con Esc.
+
+Los límites se ven al instante. Los tokens se leen en un hilo aparte, porque la primera
+vez hay que recorrer todos los registros de Claude Code.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from ctypes import CDLL
+
+try:
+    # gtk4-layer-shell tiene que cargarse antes que libwayland-client, es decir,
+    # antes de importar Gtk (ver linking.md de gtk4-layer-shell).
+    CDLL("libgtk4-layer-shell.so.0")
+except OSError:
+    sys.exit("claude-popup: falta gtk4-layer-shell")
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+import claude_usage as usage  # noqa: E402
+from claude_usage import compact, level  # noqa: E402
+
+APP_ID = "io.github.RafaelIbarraBeltran.ClaudeWaybar"
+GAP = 6            # px entre la barra y la tarjeta
+WIDTH = 330        # ancho fijo: la tarjeta se coloca una sola vez, al abrir
+LIMITS_EVERY = 5   # segundos entre lecturas de los límites
+TOKENS_EVERY = 30  # segundos entre lecturas de los tokens
+TOP = 3            # modelos y proyectos que se muestran
+CHART_HEIGHT = 44
+RANGES = (("Hoy", 1), ("7 días", 7), ("30 días", usage.DAYS))
+USAGE_PAGE = "https://claude.ai/settings/usage"  # lo que abre el botón
+LOGO = os.path.join(os.path.dirname(os.path.realpath(__file__)), "logo-popup.png")
+ALERT = "\U000f0026"  # nf-md-alert
+
+# Superficies Nord, como los demás paneles, con el terracota (#D97757) y el crema (#F0EEE6)
+# de Claude. El rojo de aviso se parece al terracota: por eso el crítico lleva un ícono.
+CSS = """
+window.claude-popup { background: transparent; }
+/* Una ventana vacía y 100 % transparente no llega a tener buffer y Hyprland no la
+   muestra, así que no recibiría clics: se le da un alfa imperceptible. */
+window.claude-popup-catcher { background-color: rgba(0, 0, 0, 0.004); }
+.card {
+    background-color: #2E3440;
+    color: #ECEFF4;
+    border: 1px solid #4C566A;
+    border-radius: 10px;
+    padding: 12px 16px;
+}
+.card, .card button { font-family: "Noto Sans", "JetBrainsMono Nerd Font", sans-serif; }
+.card .brand { font-weight: 600; font-size: 1.4em; color: #F0EEE6; }
+.card .title { font-weight: 600; font-size: 1.1em; }
+.card .usage { font-weight: 300; font-size: 2.6em; color: #F0EEE6; }
+.card .small { font-size: 0.85em; }
+.card .dim { opacity: 0.7; }
+.card .warning { color: #EBCB8B; }
+.card .critical { color: #BF616A; font-weight: 600; }
+/* Todo explícito, para que el tema de ~/.config/gtk-4.0 no cambie las barras. */
+.card progressbar { padding: 0; min-width: 0; min-height: 0; }
+.card progressbar > trough {
+    min-width: 6px;
+    min-height: 6px;
+    padding: 0;
+    background: #3B4252;
+    border: none;
+    border-radius: 3px;
+    box-shadow: none;
+}
+.card progressbar > trough > progress {
+    min-width: 0;
+    min-height: 6px;
+    margin: 0;
+    background: #D97757;
+    border: none;
+    border-radius: 3px;
+    box-shadow: none;
+}
+.card progressbar > trough > progress.empty { background: transparent; }
+.card progressbar.warning > trough > progress { background: #EBCB8B; }
+.card progressbar.critical > trough > progress { background: #BF616A; }
+.card .bar { background: #D97757; border-radius: 2px 2px 0 0; }
+.card .bar.none { background: #434C5E; }
+.card .slot:hover .bar { background: #F0EEE6; }
+.card separator { background-color: #434C5E; margin: 6px 0; min-height: 1px; }
+.card button {
+    padding: 4px 12px;
+    min-height: 0;
+    color: #ECEFF4;
+    background-color: #3B4252;
+    background-image: none;
+    border: 1px solid #4C566A;
+    border-radius: 6px;
+    box-shadow: none;
+    outline: none;
+}
+.card button:hover { background-color: #434C5E; }
+.card button:active { background-color: #4C566A; }
+.card button.range { padding: 1px 9px; font-size: 0.85em; }
+.card button.range:checked { color: #2E3440; background-color: #D97757; border-color: #D97757; }
+"""
+
+
+def hyprctl(what):
+    try:
+        out = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True,
+                             timeout=2).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def placement():
+    """Monitor bajo el cursor y dónde va la tarjeta, según Hyprland. None si no se sabe.
+
+    Devuelve (conector, x del cursor en el monitor, ancho, alto, reservado arriba,
+    reservado abajo, cursor en la mitad de abajo).
+    """
+    cur, mons = hyprctl("cursorpos"), hyprctl("monitors")
+    if not isinstance(cur, dict) or not isinstance(mons, list):
+        return None
+    for m in mons:
+        try:
+            scale = m.get("scale") or 1
+            w, h = m["width"] / scale, m["height"] / scale
+            if m["x"] <= cur["x"] < m["x"] + w and m["y"] <= cur["y"] < m["y"] + h:
+                left, top, right, bottom = m.get("reserved") or (0, 0, 0, 0)
+                return (m["name"], cur["x"] - m["x"], w, h, top, bottom,
+                        cur["y"] - m["y"] > h / 2)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def label(text="", *classes, xalign=0.0, **props):
+    return Gtk.Label(label=text, xalign=xalign, css_classes=list(classes), **props)
+
+
+def set_level(widget, state):
+    for name in ("warning", "critical"):
+        (widget.add_css_class if name == state else widget.remove_css_class)(name)
+
+
+def clear(box):
+    while child := box.get_first_child():
+        box.remove(child)
+
+
+def header(name, right):
+    """Título de sección con un texto pequeño a la derecha."""
+    box = Gtk.Box(spacing=4)
+    box.append(label(name, "title", hexpand=True))
+    box.append(label(right, "dim", "small", xalign=1.0))
+    return box
+
+
+class Limit:
+    """Una ventana del plan: nombre y %, barra, y cuándo se reinicia."""
+
+    def __init__(self, card, name):
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, margin_top=2)
+        top = Gtk.Box()
+        self.percent = label("—", xalign=1.0)
+        top.append(label(name, hexpand=True))
+        top.append(self.percent)
+        self.bar = Gtk.ProgressBar()
+        self.reset = label("", "dim", "small")
+        self.pace = label("", "dim", "small", visible=False)
+        for widget in (top, self.bar, self.reset, self.pace):
+            self.box.append(widget)
+        card.append(self.box)
+
+    def set(self, w):
+        self.box.set_visible(w is not None)
+        if w is None:
+            return
+        percent, state = w["percent"], level(w["percent"])
+        text = "—" if percent is None else f"{percent:.0f}%"
+        self.percent.set_text(f"{ALERT}  {text}" if state == "critical" else text)
+        self.bar.set_fraction(min(1.0, (percent or 0) / 100))
+        set_level(self.percent, state)
+        set_level(self.bar, state)
+        self.reset.set_text("Ya se reinició; falta leer el dato nuevo" if w["reset"] is None
+                            else usage.reset_text(w["reset"]))
+        projected = w["projected"]
+        # Con 0 % no hay ritmo que proyectar.
+        self.pace.set_visible(bool(projected))
+        if projected:
+            self.pace.set_text("A este ritmo llegas al límite antes del reinicio"
+                               if projected >= 100 else
+                               f"A este ritmo terminas en {projected:.0f}%")
+            set_level(self.pace, "warning" if projected >= 100 else "")
+
+
+class Popup(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.rows = None      # peticiones leídas, o None hasta la primera lectura
+        self.loading = False
+        self.days = 1
+
+    def do_activate(self):
+        if self.win is not None:
+            # Otro clic en el módulo con el panel abierto: se cierra, como en Plasma.
+            self.quit()
+            return
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        # Por encima de ~/.config/gtk-4.0/gtk.css: un tema puesto ahí taparía los colores
+        # de las barras.
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+        win = self.win = Gtk.Window(application=self, css_classes=["claude-popup"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "claude-popup")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        card = self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                                   css_classes=["card"])
+        card.set_size_request(WIDTH, -1)
+        self.build(card)
+        win.set_child(card)
+        self.render_limits()
+
+        place = placement()
+        if place is None:
+            # Sin datos de Hyprland: arriba a la derecha, sin tapar la barra.
+            card.set_halign(Gtk.Align.END)
+            card.set_valign(Gtk.Align.START)
+            card.set_margin_end(GAP)
+            card.set_margin_top(GAP)
+        else:
+            name, x, width, height, top, bottom, lower_half = place
+            monitors = Gdk.Display.get_default().get_monitors()
+            for i in range(monitors.get_n_items()):
+                if monitors.get_item(i).get_connector() == name:
+                    LayerShell.set_monitor(win, monitors.get_item(i))
+                else:
+                    self.add_catcher(monitors.get_item(i))
+            # Cubre también la barra, para que un clic en ella cierre el panel.
+            LayerShell.set_exclusive_zone(win, -1)
+            card_w = card.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
+            card.set_halign(Gtk.Align.START)
+            card.set_margin_start(int(max(GAP, min(x - card_w / 2, width - card_w - GAP))))
+            if lower_half:  # barra abajo: la tarjeta va encima
+                card.set_valign(Gtk.Align.END)
+                card.set_margin_bottom(int(bottom + GAP))
+            else:
+                card.set_valign(Gtk.Align.START)
+                card.set_margin_top(int(top + GAP))
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_press)
+        win.add_controller(click)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+        win.present()
+        self.load_tokens()
+        GLib.timeout_add_seconds(LIMITS_EVERY, self.render_limits)
+        GLib.timeout_add_seconds(TOKENS_EVERY, self.load_tokens)
+
+    def build(self, card):
+        """Crea los widgets una sola vez; render_limits() y render_tokens() ponen los datos."""
+        head = Gtk.Box(spacing=12)
+        head.append(Gtk.Image(file=LOGO, pixel_size=48))
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        self.updated = label("", "dim", "small")
+        names.append(label("Claude", "brand"))
+        names.append(self.updated)
+        head.append(names)
+        card.append(head)
+        card.append(Gtk.Separator())
+
+        card.append(header("Límites del plan", "Toda la cuenta"))
+        self.limits = {key: Limit(card, name) for key, (name, _) in usage.WINDOWS.items()}
+        self.no_limits = label("Abre Claude Code para leer los límites", "dim", visible=False)
+        card.append(self.no_limits)
+        card.append(Gtk.Separator())
+
+        card.append(header("Tokens", "Claude Code en este equipo"))
+        ranges, first = Gtk.Box(spacing=6, margin_top=2), None
+        for name, days in RANGES:
+            # Sin foco, para que no quede un borde de foco al abrir.
+            button = Gtk.ToggleButton(label=name, can_focus=False, css_classes=["range"],
+                                      group=first, active=days == self.days)
+            button.connect("toggled", self.on_range, days)
+            first = first or button
+            ranges.append(button)
+        card.append(ranges)
+        self.tokens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.tokens.append(label("Leyendo los registros…", "dim"))
+        card.append(self.tokens)
+        card.append(Gtk.Separator())
+
+        button = Gtk.Button(label="Ver uso en claude.ai", can_focus=False,
+                            halign=Gtk.Align.START)
+        button.connect("clicked", lambda *_: self.open_page())
+        card.append(button)
+
+    def add_catcher(self, monitor):
+        """Superficie transparente en otro monitor: un clic en él también cierra el panel."""
+        catcher = Gtk.Window(application=self, css_classes=["claude-popup-catcher"])
+        LayerShell.init_for_window(catcher)
+        LayerShell.set_namespace(catcher, LayerShell.get_namespace(self.win))
+        LayerShell.set_layer(catcher, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(catcher, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_monitor(catcher, monitor)
+        LayerShell.set_exclusive_zone(catcher, -1)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(catcher, edge, True)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: self.quit())
+        catcher.add_controller(click)
+        catcher.present()
+
+    def on_press(self, gesture, n_press, x, y):
+        target = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if target is None or not (target == self.card or target.is_ancestor(self.card)):
+            self.quit()
+
+    def on_key(self, controller, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.quit()
+            return True
+        return False
+
+    def on_range(self, button, days):
+        if button.get_active():
+            self.days = days
+            self.render_tokens()
+
+    def open_page(self):
+        try:
+            subprocess.Popen(["xdg-open", USAGE_PAGE], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print(f"claude-popup: {e}", file=sys.stderr)
+        self.quit()
+
+    def render_limits(self):
+        data = usage.limits()
+        found = {w["key"]: w for w in data["windows"]} if data else {}
+        for key, limit in self.limits.items():
+            limit.set(found.get(key))
+        self.no_limits.set_visible(not found)
+        self.updated.set_text(f"Límites leídos {usage.ago(data['age'])}" if data
+                              else "Límites sin datos")
+        set_level(self.updated, "warning" if data and data["age"] > usage.STALE else "")
+        return GLib.SOURCE_CONTINUE
+
+    def load_tokens(self):
+        if not self.loading:
+            self.loading = True
+            threading.Thread(target=self.read_tokens, daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def read_tokens(self):
+        """En otro hilo: aquí no se toca GTK."""
+        rows = None
+        try:
+            rows = usage.load_rows()
+        finally:
+            GLib.idle_add(self.tokens_ready, rows)
+
+    def tokens_ready(self, rows):
+        self.loading = False
+        if rows is not None:
+            self.rows = rows
+            self.render_tokens()
+        return GLib.SOURCE_REMOVE
+
+    def render_tokens(self):
+        if self.rows is None:
+            return
+        s, box = usage.summary(self.rows, self.days), self.tokens
+        clear(box)
+        top = Gtk.Box(spacing=16)
+        top.append(label(compact(s["tokens"]), "usage",
+                         tooltip_text="Entrada + salida + caché escrita"))
+        lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        price = f"${s['cost']:.2f} en la API" + (" o más" if s["unpriced"] else "")
+        lines.append(label(price, "dim", tooltip_text="Lo que costaría este uso pagado por "
+                                                      "tokens en la API, no lo que pagas"))
+        lines.append(label(f"{s['sessions']} " + ("sesión" if s["sessions"] == 1 else "sesiones"),
+                           "dim"))
+        top.append(lines)
+        box.append(top)
+        box.append(self.chart(s["chart"]))
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=2, margin_top=6)
+        for i, (name, key) in enumerate((("Entrada", "input"), ("Salida", "output"),
+                                         ("Caché escrita", "written"), ("Caché leída", "read"))):
+            column = i % 2 * 2
+            grid.attach(label(name, "dim", "small", margin_start=column * 5), column, i // 2, 1, 1)
+            grid.attach(label(compact(s[key]), "small", xalign=1.0, hexpand=True),
+                        column + 1, i // 2, 1, 1)
+        box.append(grid)
+        for name, items in (("Modelos", s["models"]), ("Proyectos", s["projects"])):
+            if items:
+                box.append(Gtk.Separator())
+                box.append(label(name, "title"))
+                box.append(self.shares(items, s["tokens"]))
+
+    def chart(self, slots):
+        """Tokens por hora o por día. El detalle de cada barra sale al pasar el cursor."""
+        peak = max(value for _, value in slots) or 1
+        bars = Gtk.Box(spacing=2, homogeneous=True, height_request=CHART_HEIGHT, margin_top=2)
+        for slot, value in slots:
+            name = slot if isinstance(slot, str) else f"{slot:%d/%m}"
+            column = Gtk.Box(css_classes=["slot"], tooltip_text=f"{name} · {compact(value)}")
+            column.append(Gtk.Box(css_classes=["bar"] if value else ["bar", "none"],
+                                  hexpand=True, valign=Gtk.Align.END,
+                                  height_request=max(2, round(CHART_HEIGHT * value / peak))))
+            bars.append(column)
+        first, last = slots[0][0], slots[-1][0]
+        ends = Gtk.Box()
+        ends.append(label(first if isinstance(first, str) else f"{first:%d/%m}", "dim", "small",
+                          hexpand=True))
+        ends.append(label(last if isinstance(last, str) else "Hoy", "dim", "small", xalign=1.0))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.append(bars)
+        box.append(ends)
+        return box
+
+    def shares(self, items, total):
+        grid = Gtk.Grid(column_spacing=10, row_spacing=4)
+        for row, (name, value) in enumerate(items[:TOP]):
+            # Ancho fijo: un nombre largo no debe ensanchar la tarjeta.
+            grid.attach(label(name, width_chars=15, max_width_chars=15, tooltip_text=name,
+                              ellipsize=Pango.EllipsizeMode.END), 0, row, 1, 1)
+            grid.attach(Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER,
+                                        fraction=value / total), 1, row, 1, 1)
+            grid.attach(label(compact(value), "dim", xalign=1.0, width_chars=6), 2, row, 1, 1)
+        return grid
+
+
+if __name__ == "__main__":
+    sys.exit(Popup().run(None))
