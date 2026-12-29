@@ -70,9 +70,7 @@ Haz clic en el módulo para abrir el panel. Se cierra con Esc o con un clic fuer
 
 ## El logo
 
-![Brote, la mascota del proyecto](docs/images/logo.png)
-
-El logo por defecto es Brote, una mascota original de este proyecto. Para usar otra imagen, guárdala como `~/.config/claude-waybar/logo.png` (o `logo.svg`), repite `./install.sh` y recarga Waybar. Se ve mejor si es cuadrada.
+Las capturas usan el logo de Claude, que es marca de Anthropic y no se incluye en el repo. Sin una imagen propia, el instalador dibuja un logo genérico. Para poner la tuya, guárdala como `~/.config/claude-waybar/logo.png` (o `logo.svg`), repite `./install.sh` y recarga Waybar. Se ve mejor si es cuadrada.
 
 ## Qué cuenta cada dato
 
